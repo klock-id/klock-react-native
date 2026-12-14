@@ -23,13 +23,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - node-version: '18'
-            react-native-version: '0.73.11'
           - node-version: '20'
             react-native-version: '0.73.11'
           - node-version: '22'
             react-native-version: '0.73.11'
-          - node-version: '22'
+          - node-version: '24'
+            react-native-version: '0.73.11'
+          - node-version: '26'
+            react-native-version: '0.73.11'
+          - node-version: '26'
             react-native-version: latest
     steps:
       - uses: actions/checkout@v6
