@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  react-native:
+    name: React Native (Node ${{ matrix.node-version }}, RN ${{ matrix.react-native-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node-version: '18'
+            react-native-version: '0.73.11'
+          - node-version: '20'
+            react-native-version: '0.73.11'
+          - node-version: '22'
+            react-native-version: '0.73.11'
+          - node-version: '22'
+            react-native-version: latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node-version }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.32.1
+      - run: pnpm install --frozen-lockfile
+      - if: matrix.react-native-version == 'latest'
+        run: pnpm add --save-dev --save-exact react-native@${{ matrix.react-native-version }}
+      - run: pnpm --config.shell-emulator=false run lint
+      - run: pnpm run typecheck
+      - run: pnpm run build
+      - run: pnpm run test
