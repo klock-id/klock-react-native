@@ -1,0 +1,339 @@
+import type { paths } from '@klock-id/js'
+import { AppState, Linking } from 'react-native'
+import type { SecureTokenStorage } from './storage.js'
+
+export type KlockUserInfo =
+  paths['/oauth2/userinfo']['get']['responses'][200]['content']['application/json'] & {
+    sub: string
+  }
+
+export type OAuthTokens = {
+  access_token: string
+  refresh_token?: string
+  token_type: string
+  expires_in?: number
+  scope?: string
+}
+export type AuthConfig = {
+  baseUrl: string
+  clientId: string
+  redirectUri: string
+  scopes?: string[]
+  storage: SecureTokenStorage
+  fetch?: typeof fetch
+  openAuthSession?: (url: string, redirectUri: string) => Promise<string | null>
+}
+export type AuthState = { user: KlockUserInfo | null; isLoading: boolean; error: Error | null }
+const SDK_HEADER = '@klock-id/react-native/0.1.0'
+const VERIFIER_KEY = 'klock.pkce.verifier'
+
+async function randomVerifier(): Promise<string> {
+  let bytes: Uint8Array
+  if (globalThis.crypto?.getRandomValues) {
+    bytes = globalThis.crypto.getRandomValues(new Uint8Array(32))
+  } else {
+    // Expo Crypto is optional and only loaded on runtimes without Web Crypto.
+    const expoCrypto = await import('expo-crypto')
+    bytes = await expoCrypto.getRandomBytesAsync(32)
+  }
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function base64Url(bytes: Uint8Array): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let encoded = ''
+  for (let index = 0; index < bytes.length; index += 3) {
+    const first = bytes[index] ?? 0
+    const second = bytes[index + 1]
+    const third = bytes[index + 2]
+    encoded += alphabet[first >> 2]
+    encoded += alphabet[((first & 3) << 4) | ((second ?? 0) >> 4)]
+    encoded += second === undefined ? '=' : alphabet[((second & 15) << 2) | ((third ?? 0) >> 6)]
+    encoded += third === undefined ? '=' : alphabet[third & 63]
+  }
+  return encoded.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+async function challengeFor(verifier: string): Promise<string> {
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(verifier),
+    )
+    return base64Url(new Uint8Array(digest))
+  }
+  // Expo Crypto is optional and only loaded on runtimes without Web Crypto.
+  const expoCrypto = await import('expo-crypto')
+  const encoded = await expoCrypto.digestStringAsync(
+    expoCrypto.CryptoDigestAlgorithm.SHA256,
+    verifier,
+    { encoding: expoCrypto.CryptoEncoding.BASE64 },
+  )
+  return encoded.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+export class KlockNativeAuth {
+  private readonly fetcher: typeof fetch
+  private rotation: Promise<OAuthTokens | null> | undefined
+  private pendingCallback: { url: string; promise: Promise<KlockUserInfo> } | undefined
+  private completedCallback?: { url: string; user: KlockUserInfo }
+  private readonly listeners = new Set<(state: AuthState) => void>()
+  private state: AuthState = { user: null, isLoading: true, error: null }
+  private readonly appStateSubscription: { remove(): void }
+
+  constructor(readonly config: AuthConfig) {
+    this.fetcher = config.fetch ?? globalThis.fetch.bind(globalThis)
+    this.appStateSubscription = AppState.addEventListener('change', (next) => {
+      if (next === 'active') void this.revalidate()
+    })
+  }
+
+  getSnapshot = () => this.state
+  subscribe = (listener: (state: AuthState) => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+  dispose() {
+    this.appStateSubscription.remove()
+    this.listeners.clear()
+  }
+
+  reportError(cause: unknown) {
+    const error = cause instanceof Error ? cause : new Error(String(cause))
+    this.publish({ ...this.state, isLoading: false, error })
+  }
+
+  private publish(state: AuthState) {
+    this.state = state
+    for (const listener of this.listeners) listener(state)
+  }
+
+  private url(path: string) {
+    return `${this.config.baseUrl.replace(/\/+$/, '')}${path}`
+  }
+  private headers(accessToken?: string) {
+    const headers = new Headers({ 'X-Klock-SDK': SDK_HEADER })
+    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+    return headers
+  }
+
+  async signInWithRedirect(): Promise<string | null> {
+    const verifier = await randomVerifier()
+    const state = await randomVerifier()
+    await this.config.storage.setAuxiliary(VERIFIER_KEY, JSON.stringify({ verifier, state }))
+    const query = new URLSearchParams({
+      client_id: this.config.clientId,
+      redirect_uri: this.config.redirectUri,
+      response_type: 'code',
+      scope: [...new Set(['openid', 'offline_access', ...(this.config.scopes ?? [])])].join(' '),
+      state,
+      code_challenge: await challengeFor(verifier),
+      code_challenge_method: 'S256',
+    })
+    const authUrl = `${this.url('/oauth2/authorize')}?${query}`
+    if (this.config.openAuthSession)
+      return this.config.openAuthSession(authUrl, this.config.redirectUri)
+    // Expo browser is optional; dynamically loaded so core SDK users need no Expo dependency.
+    try {
+      const browser = await import('expo-web-browser')
+      const result = await browser.openAuthSessionAsync(authUrl, this.config.redirectUri)
+      if (result.type === 'success') return result.url
+      return null
+    } catch (error) {
+      if (error instanceof Error && /Cannot find module|Cannot find package/.test(error.message)) {
+        await Linking.openURL(authUrl)
+        return null
+      }
+      throw error
+    }
+  }
+
+  exchangeCodeForTokens(callbackUrl: string): Promise<KlockUserInfo> {
+    if (this.completedCallback?.url === callbackUrl)
+      return Promise.resolve(this.completedCallback.user)
+    if (this.pendingCallback) {
+      if (this.pendingCallback.url === callbackUrl) return this.pendingCallback.promise
+      return Promise.reject(new Error('An OAuth callback exchange is already in progress'))
+    }
+    const promise = this.consumeAuthorizationCode(callbackUrl)
+      .then((user) => {
+        this.completedCallback = { url: callbackUrl, user }
+        return user
+      })
+      .finally(() => {
+        if (this.pendingCallback?.promise === promise) this.pendingCallback = undefined
+      })
+    this.pendingCallback = { url: callbackUrl, promise }
+    return promise
+  }
+
+  private async consumeAuthorizationCode(callbackUrl: string): Promise<KlockUserInfo> {
+    const callback = new URL(callbackUrl)
+    const stored = await this.config.storage.getAuxiliary(VERIFIER_KEY)
+    if (!stored) throw new Error('No pending PKCE authorization')
+    const pending: unknown = JSON.parse(stored)
+    if (
+      typeof pending !== 'object' ||
+      pending === null ||
+      typeof (pending as Record<string, unknown>).state !== 'string' ||
+      typeof (pending as Record<string, unknown>).verifier !== 'string'
+    )
+      throw new Error('Invalid pending PKCE authorization')
+    const { state, verifier } = pending as { state: string; verifier: string }
+    await this.config.storage.removeAuxiliary(VERIFIER_KEY)
+    if (callback.searchParams.get('state') !== state) throw new Error('OAuth state mismatch')
+    const error = callback.searchParams.get('error')
+    if (error) throw new Error(`OAuth authorization failed: ${error}`)
+    const code = callback.searchParams.get('code')
+    if (!code) throw new Error('OAuth callback did not include an authorization code')
+    const tokens = await this.tokenRequest({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: this.config.redirectUri,
+      client_id: this.config.clientId,
+      code_verifier: verifier,
+    })
+    await this.persist(tokens)
+    const user = await this.loadUserInfo(tokens.access_token)
+    this.publish({ user, isLoading: false, error: null })
+    return user
+  }
+
+  async restore(): Promise<KlockUserInfo | null> {
+    const tokens = await this.config.storage.read()
+    if (!tokens) {
+      this.publish({ user: null, isLoading: false, error: null })
+      return null
+    }
+    try {
+      const user = await this.loadUserInfo(tokens.accessToken)
+      this.publish({ user, isLoading: false, error: null })
+      return user
+    } catch {
+      const rotated = await this.rotate()
+      if (!rotated) {
+        this.publish({ user: null, isLoading: false, error: null })
+        return null
+      }
+      const user = await this.loadUserInfo(rotated.access_token)
+      this.publish({ user, isLoading: false, error: null })
+      return user
+    }
+  }
+
+  async revalidate(): Promise<KlockUserInfo | null> {
+    const stored = await this.config.storage.read()
+    if (!stored) return null
+    try {
+      const user = await this.loadUserInfo(stored.accessToken)
+      this.publish({ user, isLoading: false, error: null })
+      return user
+    } catch {
+      const rotated = await this.rotate()
+      if (!rotated) {
+        await this.config.storage.clear()
+        this.publish({ user: null, isLoading: false, error: null })
+        return null
+      }
+      const user = await this.loadUserInfo(rotated.access_token)
+      this.publish({ user, isLoading: false, error: null })
+      return user
+    }
+  }
+
+  async reload() {
+    return this.revalidate()
+  }
+  async signOut() {
+    const tokens = await this.config.storage.read()
+    try {
+      if (tokens) {
+        await this.fetcher(this.url('/oauth2/revoke'), {
+          method: 'POST',
+          headers: new Headers({
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Klock-SDK': SDK_HEADER,
+          }),
+          body: new URLSearchParams({
+            token: tokens.refreshToken,
+            token_type_hint: 'refresh_token',
+            client_id: this.config.clientId,
+          }).toString(),
+        })
+      }
+    } finally {
+      await this.config.storage.clear()
+      this.publish({ user: null, isLoading: false, error: null })
+    }
+  }
+
+  private async loadUserInfo(accessToken: string): Promise<KlockUserInfo> {
+    const response = await this.fetcher(this.url('/oauth2/userinfo'), {
+      headers: this.headers(accessToken),
+    })
+    if (!response.ok) throw new Error(`Userinfo request failed (${response.status})`)
+    const body: unknown = await response.json()
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      !('sub' in body) ||
+      typeof body.sub !== 'string'
+    ) {
+      throw new Error('Userinfo response did not contain a subject')
+    }
+    return body as KlockUserInfo
+  }
+
+  private async tokenRequest(values: Record<string, string>): Promise<OAuthTokens> {
+    const response = await this.fetcher(this.url('/oauth2/token'), {
+      method: 'POST',
+      headers: new Headers({
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Klock-SDK': SDK_HEADER,
+      }),
+      body: new URLSearchParams(values).toString(),
+    })
+    const body: unknown = await response.json()
+    if (!response.ok) throw new Error(`Token request failed (${response.status})`)
+    if (
+      typeof body !== 'object' ||
+      body === null ||
+      typeof (body as Record<string, unknown>).access_token !== 'string'
+    )
+      throw new Error('Token response did not contain an access token')
+    return body as OAuthTokens
+  }
+
+  private async persist(tokens: OAuthTokens) {
+    const previous = await this.config.storage.read()
+    const refreshToken = tokens.refresh_token ?? previous?.refreshToken
+    if (!refreshToken) throw new Error('Token response did not contain a refresh token')
+    await this.config.storage.write({ accessToken: tokens.access_token, refreshToken })
+  }
+
+  private rotate(): Promise<OAuthTokens | null> {
+    if (this.rotation) return this.rotation
+    this.rotation = this.performRotation().finally(() => {
+      this.rotation = undefined
+    })
+    return this.rotation
+  }
+
+  private async performRotation(): Promise<OAuthTokens | null> {
+    const tokens = await this.config.storage.read()
+    if (!tokens) return null
+    try {
+      const rotated = await this.tokenRequest({
+        grant_type: 'refresh_token',
+        refresh_token: tokens.refreshToken,
+        client_id: this.config.clientId,
+      })
+      await this.persist(rotated)
+      return rotated
+    } catch {
+      return null
+    }
+  }
+}
