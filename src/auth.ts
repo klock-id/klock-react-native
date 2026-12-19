@@ -34,8 +34,7 @@ export type SsoDiscovery = {
 }
 export type SmsChallenge = { challengeId: string }
 export type SmsVerifyResult =
-  | { status: 'signed_in'; user: KlockUserInfo }
-  | { status: 'mfa_required'; mfaTicket: string }
+  { status: 'signed_in'; user: KlockUserInfo } | { status: 'mfa_required'; mfaTicket: string }
 export type LinkAccountInput = {
   linkToken?: string
   provider?: string
@@ -173,7 +172,9 @@ export class KlockNativeAuth {
   async discoverSso(email: string): Promise<SsoDiscovery> {
     const response = await this.jsonRequest('/auth/discover', 'POST', { email })
     if (!response.ok)
-      throw new Error(await this.errorMessage(response, `SSO discovery failed (${response.status})`))
+      throw new Error(
+        await this.errorMessage(response, `SSO discovery failed (${response.status})`),
+      )
     return (await response.json()) as SsoDiscovery
   }
 
@@ -190,11 +191,14 @@ export class KlockNativeAuth {
       code,
     })
     if (!response.ok)
-      throw new Error(await this.errorMessage(response, `SMS verification failed (${response.status})`))
+      throw new Error(
+        await this.errorMessage(response, `SMS verification failed (${response.status})`),
+      )
     const body = (await response.json()) as Record<string, unknown>
     if (response.status === 202 && typeof body.mfaTicket === 'string')
       return { status: 'mfa_required', mfaTicket: body.mfaTicket }
-    if (typeof body.accessToken !== 'string') throw new Error('Sign-in response did not include a token')
+    if (typeof body.accessToken !== 'string')
+      throw new Error('Sign-in response did not include a token')
     const tokens: OAuthTokens = {
       access_token: body.accessToken,
       token_type: 'Bearer',
@@ -211,7 +215,9 @@ export class KlockNativeAuth {
     if (!stored) throw new Error('Authentication required to link an account')
     const response = await this.jsonRequest('/auth/account/link', 'POST', input, stored.accessToken)
     if (!response.ok)
-      throw new Error(await this.errorMessage(response, `Account linking failed (${response.status})`))
+      throw new Error(
+        await this.errorMessage(response, `Account linking failed (${response.status})`),
+      )
   }
 
   async unlinkAccount(provider: string): Promise<void> {
@@ -224,7 +230,9 @@ export class KlockNativeAuth {
       stored.accessToken,
     )
     if (!response.ok)
-      throw new Error(await this.errorMessage(response, `Account unlink failed (${response.status})`))
+      throw new Error(
+        await this.errorMessage(response, `Account unlink failed (${response.status})`),
+      )
   }
 
   async signInWithRedirect(): Promise<string | null> {
