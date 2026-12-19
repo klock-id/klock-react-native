@@ -24,6 +24,26 @@ export type AuthConfig = {
   openAuthSession?: (url: string, redirectUri: string) => Promise<string | null>
 }
 export type AuthState = { user: KlockUserInfo | null; isLoading: boolean; error: Error | null }
+export type SsoDiscovery = {
+  matched: boolean
+  provider?: string
+  slug?: string
+  name?: string
+  protocol?: string
+  startUrl?: string
+}
+export type SmsChallenge = { challengeId: string }
+export type SmsVerifyResult =
+  { status: 'signed_in'; user: KlockUserInfo } | { status: 'mfa_required'; mfaTicket: string }
+export type LinkAccountInput = {
+  linkToken?: string
+  provider?: string
+  providerSub?: string
+  email?: string
+  emailVerified?: boolean
+  name?: string
+  groups?: string[]
+}
 const SDK_HEADER = '@klock-id/react-native/0.1.0'
 const VERIFIER_KEY = 'klock.pkce.verifier'
 
@@ -117,6 +137,102 @@ export class KlockNativeAuth {
     const headers = new Headers({ 'X-Klock-SDK': SDK_HEADER })
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
     return headers
+  }
+
+  private async jsonRequest(
+    path: string,
+    method: string,
+    body: unknown,
+    accessToken?: string,
+  ): Promise<Response> {
+    const headers = this.headers(accessToken)
+    headers.set('Content-Type', 'application/json')
+    headers.set('Accept', 'application/json')
+    const init: RequestInit = { method, headers }
+    if (body !== undefined) init.body = JSON.stringify(body)
+    return this.fetcher(this.url(path), init)
+  }
+
+  private async errorMessage(response: Response, fallback: string): Promise<string> {
+    try {
+      const payload: unknown = await response.json()
+      if (
+        typeof payload === 'object' &&
+        payload !== null &&
+        'message' in payload &&
+        typeof payload.message === 'string'
+      )
+        return payload.message
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    return fallback
+  }
+
+  async discoverSso(email: string): Promise<SsoDiscovery> {
+    const response = await this.jsonRequest('/auth/discover', 'POST', { email })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `SSO discovery failed (${response.status})`),
+      )
+    return (await response.json()) as SsoDiscovery
+  }
+
+  async startSmsPasswordless(phone: string): Promise<SmsChallenge> {
+    const response = await this.jsonRequest('/auth/passwordless/sms/start', 'POST', { phone })
+    if (!response.ok)
+      throw new Error(await this.errorMessage(response, `SMS sign-in failed (${response.status})`))
+    return (await response.json()) as SmsChallenge
+  }
+
+  async verifySmsPasswordless(challengeId: string, code: string): Promise<SmsVerifyResult> {
+    const response = await this.jsonRequest('/auth/passwordless/sms/verify', 'POST', {
+      challengeId,
+      code,
+    })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `SMS verification failed (${response.status})`),
+      )
+    const body = (await response.json()) as Record<string, unknown>
+    if (response.status === 202 && typeof body.mfaTicket === 'string')
+      return { status: 'mfa_required', mfaTicket: body.mfaTicket }
+    if (typeof body.accessToken !== 'string')
+      throw new Error('Sign-in response did not include a token')
+    const tokens: OAuthTokens = {
+      access_token: body.accessToken,
+      token_type: 'Bearer',
+    }
+    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
+    await this.persist(tokens)
+    const user = await this.loadUserInfo(tokens.access_token)
+    this.publish({ user, isLoading: false, error: null })
+    return { status: 'signed_in', user }
+  }
+
+  async linkAccount(input: LinkAccountInput): Promise<void> {
+    const stored = await this.config.storage.read()
+    if (!stored) throw new Error('Authentication required to link an account')
+    const response = await this.jsonRequest('/auth/account/link', 'POST', input, stored.accessToken)
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Account linking failed (${response.status})`),
+      )
+  }
+
+  async unlinkAccount(provider: string): Promise<void> {
+    const stored = await this.config.storage.read()
+    if (!stored) throw new Error('Authentication required to unlink an account')
+    const response = await this.jsonRequest(
+      `/auth/account/link/${encodeURIComponent(provider)}`,
+      'DELETE',
+      undefined,
+      stored.accessToken,
+    )
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Account unlink failed (${response.status})`),
+      )
   }
 
   async signInWithRedirect(): Promise<string | null> {

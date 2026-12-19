@@ -9,10 +9,27 @@ import {
   useSyncExternalStore,
 } from 'react'
 import { Linking } from 'react-native'
-import type { AuthConfig, AuthState, KlockUserInfo } from './auth.js'
+import type {
+  AuthConfig,
+  AuthState,
+  KlockUserInfo,
+  LinkAccountInput,
+  SmsChallenge,
+  SmsVerifyResult,
+  SsoDiscovery,
+} from './auth.js'
 import { KlockNativeAuth } from './auth.js'
 
-export type { AuthConfig, AuthState, KlockUserInfo, OAuthTokens } from './auth.js'
+export type {
+  AuthConfig,
+  AuthState,
+  KlockUserInfo,
+  LinkAccountInput,
+  OAuthTokens,
+  SmsChallenge,
+  SmsVerifyResult,
+  SsoDiscovery,
+} from './auth.js'
 export { KlockNativeAuth } from './auth.js'
 export type { StorageAdapter } from './storage.js'
 export { ExpoSecureStoreAdapter, InMemoryStorageAdapter, SecureTokenStorage } from './storage.js'
@@ -23,6 +40,11 @@ type AuthValue = AuthState & {
   exchangeCodeForTokens: (callbackUrl: string) => Promise<KlockUserInfo>
   signOut: () => Promise<void>
   reload: () => Promise<KlockUserInfo | null>
+  discoverSso: (email: string) => Promise<SsoDiscovery>
+  startSmsPasswordless: (phone: string) => Promise<SmsChallenge>
+  verifySmsPasswordless: (challengeId: string, code: string) => Promise<SmsVerifyResult>
+  linkAccount: (input: LinkAccountInput) => Promise<void>
+  unlinkAccount: (provider: string) => Promise<void>
   client: KlockNativeAuth
 }
 const AuthContext = createContext<AuthValue | null>(null)
@@ -77,6 +99,11 @@ export function KlockProvider({ config, children }: KlockProviderProps) {
       exchangeCodeForTokens: (callbackUrl) => client.exchangeCodeForTokens(callbackUrl),
       signOut: () => client.signOut(),
       reload: () => client.reload(),
+      discoverSso: (email) => client.discoverSso(email),
+      startSmsPasswordless: (phone) => client.startSmsPasswordless(phone),
+      verifySmsPasswordless: (challengeId, code) => client.verifySmsPasswordless(challengeId, code),
+      linkAccount: (input) => client.linkAccount(input),
+      unlinkAccount: (provider) => client.unlinkAccount(provider),
       client,
     }),
     [client, config.redirectUri, state],
