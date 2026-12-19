@@ -33,7 +33,7 @@
     "prepack": "pnpm run build"
   },
   "dependencies": {
-    "@klock-id/js": "^0.1.0"
+    "@klock-id/js": "^0.3.0"
   },
   "peerDependencies": {
     "expo-auth-session": "*",
