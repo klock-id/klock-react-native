@@ -3,4 +3,4 @@ allowBuilds:
   esbuild: true
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
-  - '@klock-id/js@0.1.0'
+  - '@klock-id/js'
