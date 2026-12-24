@@ -44,6 +44,42 @@ export type LinkAccountInput = {
   name?: string
   groups?: string[]
 }
+export type AuthBrokers = {
+  smsEnabled?: boolean
+  passkeyUrl?: string
+  brokers: Array<{ slug: string; name: string; protocol?: string }>
+}
+export type OwnSession = {
+  id: string
+  amr: string[]
+  createdAt: string
+  authTime: string
+  current: boolean
+  device?: string
+  lastActiveAt?: string
+}
+export type UserProfile = {
+  id: string
+  email: string
+  tenant: string
+  roles: string[]
+  permissions: string[]
+  authTime: number
+  amr: string[]
+  orgId?: string | null
+  name?: string
+  firstName?: string
+  lastName?: string
+  picture?: string
+}
+export type UpdateProfileInput = {
+  name?: string
+  firstName?: string
+  lastName?: string
+  picture?: string
+}
+export type EmailPasswordlessMethod = 'otp' | 'magic_link'
+export type EmailChallenge = { challengeId: string }
 const SDK_HEADER = '@klock-id/react-native/0.1.0'
 const VERIFIER_KEY = 'klock.pkce.verifier'
 
@@ -232,6 +268,138 @@ export class KlockNativeAuth {
     if (!response.ok)
       throw new Error(
         await this.errorMessage(response, `Account unlink failed (${response.status})`),
+      )
+  }
+
+  async verifyMfa(mfaTicket: string, code: string): Promise<KlockUserInfo> {
+    const response = await this.jsonRequest('/auth/mfa/verify', 'POST', { mfaTicket, code })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `MFA verification failed (${response.status})`),
+      )
+    const body = (await response.json()) as Record<string, unknown>
+    if (typeof body.accessToken !== 'string')
+      throw new Error('MFA verification response did not include a token')
+    const tokens: OAuthTokens = {
+      access_token: body.accessToken,
+      token_type: 'Bearer',
+    }
+    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
+    await this.persist(tokens)
+    const user = await this.loadUserInfo(tokens.access_token)
+    this.publish({ user, isLoading: false, error: null })
+    return user
+  }
+
+  async authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    const stored = await this.config.storage.read()
+    const buildHeaders = (accessToken?: string) => {
+      const headers = new Headers(init.headers)
+      if (!headers.has('X-Klock-SDK')) headers.set('X-Klock-SDK', SDK_HEADER)
+      if (accessToken && !headers.has('Authorization')) {
+        headers.set('Authorization', `Bearer ${accessToken}`)
+      }
+      return headers
+    }
+    const response = await this.fetcher(input, {
+      ...init,
+      headers: buildHeaders(stored?.accessToken),
+    })
+    if (response.status !== 401 || !stored) return response
+    const rotated = await this.rotate()
+    if (!rotated) return response
+    return this.fetcher(input, { ...init, headers: buildHeaders(rotated.access_token) })
+  }
+
+  async listBrokers(): Promise<AuthBrokers> {
+    const response = await this.fetcher(this.url('/auth/brokers'), { headers: this.headers() })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Failed to load auth brokers (${response.status})`),
+      )
+    return (await response.json()) as AuthBrokers
+  }
+
+  async startEmailPasswordless(
+    email: string,
+    method: EmailPasswordlessMethod = 'otp',
+  ): Promise<EmailChallenge> {
+    const response = await this.jsonRequest('/auth/passwordless/start', 'POST', { email, method })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Email sign-in failed (${response.status})`),
+      )
+    return (await response.json()) as EmailChallenge
+  }
+
+  async verifyEmailPasswordless(challengeId: string, code: string): Promise<SmsVerifyResult> {
+    const response = await this.jsonRequest('/auth/passwordless/verify', 'POST', {
+      challengeId,
+      code,
+    })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Email verification failed (${response.status})`),
+      )
+    const body = (await response.json()) as Record<string, unknown>
+    if (response.status === 202 && typeof body.mfaTicket === 'string')
+      return { status: 'mfa_required', mfaTicket: body.mfaTicket }
+    if (typeof body.accessToken !== 'string')
+      throw new Error('Sign-in response did not include a token')
+    const tokens: OAuthTokens = {
+      access_token: body.accessToken,
+      token_type: 'Bearer',
+    }
+    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
+    await this.persist(tokens)
+    const user = await this.loadUserInfo(tokens.access_token)
+    this.publish({ user, isLoading: false, error: null })
+    return { status: 'signed_in', user }
+  }
+
+  async getProfile(): Promise<UserProfile> {
+    const response = await this.authorizedFetch(this.url('/auth/session/me'), {
+      headers: { Accept: 'application/json' },
+    })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Failed to load profile (${response.status})`),
+      )
+    return (await response.json()) as UserProfile
+  }
+
+  async updateProfile(input: UpdateProfileInput): Promise<UserProfile> {
+    const response = await this.authorizedFetch(this.url('/auth/account/profile'), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(input),
+    })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Failed to update profile (${response.status})`),
+      )
+    return (await response.json()) as UserProfile
+  }
+
+  async listSessions(): Promise<OwnSession[]> {
+    const response = await this.authorizedFetch(this.url('/auth/sessions'), {
+      headers: { Accept: 'application/json' },
+    })
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Failed to list sessions (${response.status})`),
+      )
+    return (await response.json()) as OwnSession[]
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      this.url(`/auth/sessions/${encodeURIComponent(sessionId)}`),
+      { method: 'DELETE' },
+    )
+    if (!response.ok)
+      throw new Error(
+        await this.errorMessage(response, `Failed to revoke session (${response.status})`),
       )
   }
 

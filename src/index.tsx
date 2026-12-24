@@ -10,25 +10,37 @@ import {
 } from 'react'
 import { Linking } from 'react-native'
 import type {
+  AuthBrokers,
   AuthConfig,
   AuthState,
+  EmailChallenge,
+  EmailPasswordlessMethod,
   KlockUserInfo,
   LinkAccountInput,
+  OwnSession,
   SmsChallenge,
   SmsVerifyResult,
   SsoDiscovery,
+  UpdateProfileInput,
+  UserProfile,
 } from './auth.js'
 import { KlockNativeAuth } from './auth.js'
 
 export type {
+  AuthBrokers,
   AuthConfig,
   AuthState,
+  EmailChallenge,
+  EmailPasswordlessMethod,
   KlockUserInfo,
   LinkAccountInput,
   OAuthTokens,
+  OwnSession,
   SmsChallenge,
   SmsVerifyResult,
   SsoDiscovery,
+  UpdateProfileInput,
+  UserProfile,
 } from './auth.js'
 export { KlockNativeAuth } from './auth.js'
 export type { StorageAdapter } from './storage.js'
@@ -45,6 +57,18 @@ type AuthValue = AuthState & {
   verifySmsPasswordless: (challengeId: string, code: string) => Promise<SmsVerifyResult>
   linkAccount: (input: LinkAccountInput) => Promise<void>
   unlinkAccount: (provider: string) => Promise<void>
+  verifyMfa: (mfaTicket: string, code: string) => Promise<KlockUserInfo>
+  authorizedFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+  listBrokers: () => Promise<AuthBrokers>
+  startEmailPasswordless: (
+    email: string,
+    method?: EmailPasswordlessMethod,
+  ) => Promise<EmailChallenge>
+  verifyEmailPasswordless: (challengeId: string, code: string) => Promise<SmsVerifyResult>
+  getProfile: () => Promise<UserProfile>
+  updateProfile: (input: UpdateProfileInput) => Promise<UserProfile>
+  listSessions: () => Promise<OwnSession[]>
+  revokeSession: (sessionId: string) => Promise<void>
   client: KlockNativeAuth
 }
 const AuthContext = createContext<AuthValue | null>(null)
@@ -104,6 +128,16 @@ export function KlockProvider({ config, children }: KlockProviderProps) {
       verifySmsPasswordless: (challengeId, code) => client.verifySmsPasswordless(challengeId, code),
       linkAccount: (input) => client.linkAccount(input),
       unlinkAccount: (provider) => client.unlinkAccount(provider),
+      verifyMfa: (mfaTicket, code) => client.verifyMfa(mfaTicket, code),
+      authorizedFetch: (input, init) => client.authorizedFetch(input, init),
+      listBrokers: () => client.listBrokers(),
+      startEmailPasswordless: (email, method) => client.startEmailPasswordless(email, method),
+      verifyEmailPasswordless: (challengeId, code) =>
+        client.verifyEmailPasswordless(challengeId, code),
+      getProfile: () => client.getProfile(),
+      updateProfile: (input) => client.updateProfile(input),
+      listSessions: () => client.listSessions(),
+      revokeSession: (sessionId) => client.revokeSession(sessionId),
       client,
     }),
     [client, config.redirectUri, state],
@@ -140,4 +174,26 @@ export function SignedIn({ children }: { children: ReactNode }) {
 export function SignedOut({ children }: { children: ReactNode }) {
   const { isAuthenticated, isLoading } = useAuth()
   return !isLoading && !isAuthenticated ? children : null
+}
+
+export type ProtectProps = {
+  permission?: string
+  role?: string
+  fallback?: ReactNode
+  children: ReactNode
+}
+
+export function Protect({ permission, role, fallback = null, children }: ProtectProps) {
+  const { user, isLoading } = useAuth()
+  if (isLoading || !user) return fallback
+  const record = user as Record<string, unknown>
+  if (permission) {
+    const perms = Array.isArray(record.permissions) ? record.permissions : []
+    if (!perms.includes(permission)) return fallback
+  }
+  if (role) {
+    const roles = Array.isArray(record.roles) ? record.roles : []
+    if (!roles.includes(role)) return fallback
+  }
+  return children
 }
