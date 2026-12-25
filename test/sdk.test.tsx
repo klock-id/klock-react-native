@@ -6,6 +6,7 @@ import type { KlockUserInfo } from '../src/auth.js'
 import { KlockNativeAuth } from '../src/auth.js'
 import {
   KlockProvider,
+  Protect,
   SignedIn,
   SignedOut,
   useAuth,
@@ -199,7 +200,7 @@ describe('native auth', () => {
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers)
       expect(headers.get('Authorization')).toBe('Bearer oidc-access')
-      expect(headers.get('X-Klock-SDK')).toBe('@klock-id/react-native/0.1.0')
+      expect(headers.get('X-Klock-SDK')).toBe('@klock-id/react-native/0.2.0')
       return json(session)
     }) as typeof globalThis.fetch
     const auth = new KlockNativeAuth(config(tokens, fetch))
@@ -292,5 +293,107 @@ describe('native auth', () => {
     })
     expect(mounted().root.findByType(Text).children).toEqual(['outside'])
     await act(async () => mounted().unmount())
+  })
+
+  it('supports verifyMfa, authorizedFetch 401 rotation, email passwordless, profile/sessions, and Protect', async () => {
+    const tokens = new SecureTokenStorage(new InMemoryStorageAdapter())
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const headers = new Headers(init?.headers)
+      if (url.endsWith('/auth/mfa/verify')) {
+        return json({ accessToken: 'mfa-acc', refreshToken: 'mfa-ref' })
+      }
+      if (url.endsWith('/auth/passwordless/start')) {
+        return json({ challengeId: 'ch-email-1' })
+      }
+      if (url.endsWith('/auth/passwordless/verify')) {
+        return json({ mfaTicket: 'mfa-ticket-2' }, 202)
+      }
+      if (url.endsWith('/auth/brokers')) {
+        return json({ smsEnabled: true, brokers: [{ slug: 'google', name: 'Google' }] })
+      }
+      if (url.endsWith('/oauth2/userinfo')) {
+        return json({ ...session, permissions: ['billing.read'], roles: ['admin'] })
+      }
+      if (url.endsWith('/oauth2/token')) {
+        return json({
+          access_token: 'rotated-acc',
+          refresh_token: 'rotated-ref',
+          token_type: 'Bearer',
+        })
+      }
+      if (url === 'https://api.example.test/orders') {
+        if (headers.get('Authorization') === 'Bearer mfa-acc')
+          return json({ error: 'expired' }, 401)
+        if (headers.get('Authorization') === 'Bearer rotated-acc') return json({ ok: true })
+        return json({ error: 'bad' }, 403)
+      }
+      if (url.endsWith('/auth/account/profile')) {
+        return json({
+          id: 'user-1',
+          email: 'ada@example.test',
+          tenant: 'acme',
+          roles: [],
+          permissions: [],
+          authTime: 1,
+          amr: [],
+          name: 'Ada',
+        })
+      }
+      if (url.endsWith('/auth/sessions')) {
+        return json([
+          {
+            id: 's1',
+            amr: ['pwd'],
+            createdAt: '2026-01-01',
+            authTime: '2026-01-01',
+            current: true,
+          },
+        ])
+      }
+      if (url.endsWith('/auth/sessions/s1') && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 })
+      }
+      throw new Error(`Unexpected URL ${url}`)
+    }
+
+    const client = new KlockNativeAuth(config(tokens, fetch))
+    const challenge = await client.startEmailPasswordless('ada@example.test', 'otp')
+    expect(challenge.challengeId).toBe('ch-email-1')
+
+    const step1 = await client.verifyEmailPasswordless('ch-email-1', '123456')
+    expect(step1).toEqual({ status: 'mfa_required', mfaTicket: 'mfa-ticket-2' })
+
+    const signedIn = await client.verifyMfa('mfa-ticket-2', '654321')
+    expect(signedIn.email).toBe('user@example.com')
+
+    const apiRes = await client.authorizedFetch('https://api.example.test/orders')
+    expect(apiRes.status).toBe(200)
+    expect(await apiRes.json()).toEqual({ ok: true })
+
+    const brokers = await client.listBrokers()
+    expect(brokers.brokers[0]?.slug).toBe('google')
+
+    const updated = await client.updateProfile({ name: 'Ada' })
+    expect(updated.name).toBe('Ada')
+
+    const sessions = await client.listSessions()
+    expect(sessions[0]?.id).toBe('s1')
+    await client.revokeSession('s1')
+
+    let renderer: ReactTestRenderer | undefined
+    await act(async () => {
+      renderer = create(
+        <KlockProvider config={config(tokens, fetch)}>
+          <Protect permission="billing.read" fallback={<Text>denied</Text>}>
+            <Text>allowed</Text>
+          </Protect>
+        </KlockProvider>,
+      )
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(renderer?.root.findByType(Text).children).toEqual(['allowed'])
+    await act(async () => renderer?.unmount())
+    client.dispose()
   })
 })

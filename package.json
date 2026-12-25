@@ -1,6 +1,6 @@
 {
   "name": "@klock-id/react-native",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "React Native authentication SDK for Klock",
   "license": "Apache-2.0",
   "type": "module",
@@ -33,7 +33,7 @@
     "prepack": "pnpm run build"
   },
   "dependencies": {
-    "@klock-id/js": "^0.3.0"
+    "@klock-id/js": "^0.4.0"
   },
   "peerDependencies": {
     "expo-auth-session": "*",
