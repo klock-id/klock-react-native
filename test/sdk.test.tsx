@@ -200,7 +200,7 @@ describe('native auth', () => {
     const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers)
       expect(headers.get('Authorization')).toBe('Bearer oidc-access')
-      expect(headers.get('X-Klock-SDK')).toBe('@klock-id/react-native/0.1.0')
+      expect(headers.get('X-Klock-SDK')).toBe('@klock-id/react-native/0.2.0')
       return json(session)
     }) as typeof globalThis.fetch
     const auth = new KlockNativeAuth(config(tokens, fetch))

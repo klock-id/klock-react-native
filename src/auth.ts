@@ -80,7 +80,7 @@ export type UpdateProfileInput = {
 }
 export type EmailPasswordlessMethod = 'otp' | 'magic_link'
 export type EmailChallenge = { challengeId: string }
-const SDK_HEADER = '@klock-id/react-native/0.1.0'
+const SDK_HEADER = '@klock-id/react-native/0.2.0'
 const VERIFIER_KEY = 'klock.pkce.verifier'
 
 async function randomVerifier(): Promise<string> {
