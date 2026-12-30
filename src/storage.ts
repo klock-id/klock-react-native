@@ -40,27 +40,53 @@ export class ExpoSecureStoreAdapter implements StorageAdapter {
   }
 }
 
+export type StoredTokens = {
+  accessToken: string
+  refreshToken?: string
+  csrfToken?: string
+  tokenKind?: 'oauth' | 'session'
+}
+
 export class SecureTokenStorage {
   constructor(
     private readonly adapter: StorageAdapter,
     private readonly key = 'klock.session',
   ) {}
-  async read(): Promise<{ refreshToken: string; accessToken: string } | null> {
+  async read(): Promise<StoredTokens | null> {
     const raw = await this.adapter.getItem(this.key)
     if (!raw) return null
     try {
       const value: unknown = JSON.parse(raw)
       if (typeof value !== 'object' || value === null) return null
-      const { refreshToken, accessToken } = value as Record<string, unknown>
-      return typeof refreshToken === 'string' && typeof accessToken === 'string'
-        ? { refreshToken, accessToken }
-        : null
+      const { refreshToken, accessToken, csrfToken, tokenKind } = value as Record<string, unknown>
+      if (typeof accessToken !== 'string' || accessToken === '') return null
+      const result: StoredTokens = { accessToken }
+      if (typeof refreshToken === 'string' && refreshToken !== '') {
+        result.refreshToken = refreshToken
+      }
+      if (typeof csrfToken === 'string' && csrfToken !== '') {
+        result.csrfToken = csrfToken
+      }
+      if (tokenKind === 'oauth' || tokenKind === 'session') {
+        result.tokenKind = tokenKind
+      }
+      return result
     } catch {
       return null
     }
   }
-  async write(tokens: { refreshToken: string; accessToken: string }) {
-    await this.adapter.setItem(this.key, JSON.stringify(tokens))
+  async write(tokens: StoredTokens) {
+    const payload: StoredTokens = { accessToken: tokens.accessToken }
+    if (typeof tokens.refreshToken === 'string' && tokens.refreshToken !== '') {
+      payload.refreshToken = tokens.refreshToken
+    }
+    if (typeof tokens.csrfToken === 'string' && tokens.csrfToken !== '') {
+      payload.csrfToken = tokens.csrfToken
+    }
+    if (tokens.tokenKind === 'oauth' || tokens.tokenKind === 'session') {
+      payload.tokenKind = tokens.tokenKind
+    }
+    await this.adapter.setItem(this.key, JSON.stringify(payload))
   }
   async clear() {
     await this.adapter.removeItem(this.key)

@@ -43,7 +43,7 @@ export type {
   UserProfile,
 } from './auth.js'
 export { KlockNativeAuth } from './auth.js'
-export type { StorageAdapter } from './storage.js'
+export type { StorageAdapter, StoredTokens } from './storage.js'
 export { ExpoSecureStoreAdapter, InMemoryStorageAdapter, SecureTokenStorage } from './storage.js'
 
 type AuthValue = AuthState & {
@@ -89,7 +89,28 @@ function matchesRedirectUrl(callbackUrl: string, redirectUri: string) {
 
 export type KlockProviderProps = { config: AuthConfig; children: ReactNode }
 export function KlockProvider({ config, children }: KlockProviderProps) {
-  const client = useMemo(() => new KlockNativeAuth(config), [config])
+  const {
+    baseUrl,
+    clientId,
+    redirectUri,
+    scopes,
+    storage,
+    fetch: customFetch,
+    openAuthSession,
+  } = config
+  const scopesKey = scopes ? scopes.join('\0') : ''
+  const client = useMemo(() => {
+    const resolvedConfig: AuthConfig = {
+      baseUrl,
+      clientId,
+      redirectUri,
+      storage,
+      ...(scopesKey !== '' ? { scopes: scopesKey.split('\0') } : {}),
+      ...(customFetch !== undefined ? { fetch: customFetch } : {}),
+      ...(openAuthSession !== undefined ? { openAuthSession } : {}),
+    }
+    return new KlockNativeAuth(resolvedConfig)
+  }, [baseUrl, clientId, redirectUri, scopesKey, storage, customFetch, openAuthSession])
   const state = useSyncExternalStore(client.subscribe, client.getSnapshot, client.getSnapshot)
   useEffect(() => {
     void client.restore().catch((cause) => {

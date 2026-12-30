@@ -1,6 +1,6 @@
 import type { paths } from '@klock-id/js'
 import { AppState, Linking } from 'react-native'
-import type { SecureTokenStorage } from './storage.js'
+import type { SecureTokenStorage, StoredTokens } from './storage.js'
 
 export type KlockUserInfo =
   paths['/oauth2/userinfo']['get']['responses'][200]['content']['application/json'] & {
@@ -83,6 +83,41 @@ export type EmailChallenge = { challengeId: string }
 const SDK_HEADER = '@klock-id/react-native/0.2.0'
 const VERIFIER_KEY = 'klock.pkce.verifier'
 
+class AuthHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message)
+    this.name = 'AuthHttpError'
+  }
+}
+
+type RotationOutcome =
+  | { status: 'rotated'; tokens: StoredTokens }
+  | { status: 'auth_failed'; error: Error }
+  | { status: 'transient_error'; error: Error }
+
+function isDefinitiveAuthError(cause: unknown): boolean {
+  if (!(cause instanceof AuthHttpError)) return false
+  if (cause.status === 401) return true
+  return cause.status === 400 && (cause.code === 'invalid_grant' || cause.code === 'invalid_token')
+}
+
+function isStateChangingMethod(method: string): boolean {
+  return !/^(GET|HEAD|OPTIONS)$/i.test(method)
+}
+
+function isReadableStreamLike(value: unknown): value is ReadableStream<Uint8Array> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'getReader' in value &&
+    typeof (value as { getReader?: unknown }).getReader === 'function'
+  )
+}
+
 async function randomVerifier(): Promise<string> {
   let bytes: Uint8Array
   if (globalThis.crypto?.getRandomValues) {
@@ -130,9 +165,9 @@ async function challengeFor(verifier: string): Promise<string> {
 
 export class KlockNativeAuth {
   private readonly fetcher: typeof fetch
-  private rotation: Promise<OAuthTokens | null> | undefined
+  private rotation: Promise<RotationOutcome> | undefined
   private pendingCallback: { url: string; promise: Promise<KlockUserInfo> } | undefined
-  private completedCallback?: { url: string; user: KlockUserInfo }
+  private completedCallback: { url: string; user: KlockUserInfo } | undefined
   private readonly listeners = new Set<(state: AuthState) => void>()
   private state: AuthState = { user: null, isLoading: true, error: null }
   private readonly appStateSubscription: { remove(): void }
@@ -140,7 +175,7 @@ export class KlockNativeAuth {
   constructor(readonly config: AuthConfig) {
     this.fetcher = config.fetch ?? globalThis.fetch.bind(globalThis)
     this.appStateSubscription = AppState.addEventListener('change', (next) => {
-      if (next === 'active') void this.revalidate()
+      if (next === 'active') void this.revalidate().catch((cause) => this.reportError(cause))
     })
   }
 
@@ -169,9 +204,27 @@ export class KlockNativeAuth {
   private url(path: string) {
     return `${this.config.baseUrl.replace(/\/+$/, '')}${path}`
   }
-  private headers(accessToken?: string) {
+
+  private isAllowedTargetUrl(input: RequestInfo | URL): boolean {
+    let base: URL
+    let target: URL
+    try {
+      base = new URL(this.config.baseUrl)
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      target = new URL(raw)
+    } catch {
+      return false
+    }
+    if (target.origin !== base.origin) return false
+    const basePath = base.pathname.replace(/\/+$/, '')
+    if (basePath === '') return true
+    return target.pathname === basePath || target.pathname.startsWith(`${basePath}/`)
+  }
+
+  private headers(accessToken?: string, csrfToken?: string) {
     const headers = new Headers({ 'X-Klock-SDK': SDK_HEADER })
     if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`)
+    if (csrfToken) headers.set('X-CSRF-Token', csrfToken)
     return headers
   }
 
@@ -180,8 +233,9 @@ export class KlockNativeAuth {
     method: string,
     body: unknown,
     accessToken?: string,
+    csrfToken?: string,
   ): Promise<Response> {
-    const headers = this.headers(accessToken)
+    const headers = this.headers(accessToken, isStateChangingMethod(method) ? csrfToken : undefined)
     headers.set('Content-Type', 'application/json')
     headers.set('Accept', 'application/json')
     const init: RequestInit = { method, headers }
@@ -189,20 +243,64 @@ export class KlockNativeAuth {
     return this.fetcher(this.url(path), init)
   }
 
-  private async errorMessage(response: Response, fallback: string): Promise<string> {
+  private async errorInfo(
+    response: Response,
+    fallback: string,
+  ): Promise<{ message: string; code?: string }> {
     try {
       const payload: unknown = await response.json()
-      if (
-        typeof payload === 'object' &&
-        payload !== null &&
-        'message' in payload &&
-        typeof payload.message === 'string'
-      )
-        return payload.message
+      if (typeof payload === 'object' && payload !== null) {
+        const record = payload as Record<string, unknown>
+        const message = typeof record.message === 'string' ? record.message : fallback
+        const code =
+          typeof record.error === 'string'
+            ? record.error
+            : typeof record.code === 'string'
+              ? record.code
+              : undefined
+        return code !== undefined ? { message, code } : { message }
+      }
     } catch {
       // Ignore non-JSON error bodies.
     }
-    return fallback
+    return { message: fallback }
+  }
+
+  private async errorMessage(response: Response, fallback: string): Promise<string> {
+    return (await this.errorInfo(response, fallback)).message
+  }
+
+  private extractSessionTokens(
+    body: Record<string, unknown>,
+    missingMessage: string,
+  ): StoredTokens {
+    if (typeof body.accessToken !== 'string' || body.accessToken === '') {
+      throw new Error(missingMessage)
+    }
+    const next: StoredTokens = {
+      accessToken: body.accessToken,
+      tokenKind: 'session',
+    }
+    if (typeof body.refreshToken === 'string' && body.refreshToken !== '') {
+      next.refreshToken = body.refreshToken
+    }
+    if (typeof body.csrfToken === 'string' && body.csrfToken !== '') {
+      next.csrfToken = body.csrfToken
+    }
+    return next
+  }
+
+  private async completeSessionSignIn(
+    body: Record<string, unknown>,
+    missingMessage: string,
+  ): Promise<KlockUserInfo> {
+    const sessionTokens = this.extractSessionTokens(body, missingMessage)
+    this.completedCallback = undefined
+    // Never reuse any prior user's refresh token or CSRF proof on a fresh sign-in.
+    await this.config.storage.write(sessionTokens)
+    const user = await this.loadSessionUserInfo(sessionTokens.accessToken)
+    this.publish({ user, isLoading: false, error: null })
+    return user
   }
 
   async discoverSso(email: string): Promise<SsoDiscovery> {
@@ -233,23 +331,18 @@ export class KlockNativeAuth {
     const body = (await response.json()) as Record<string, unknown>
     if (response.status === 202 && typeof body.mfaTicket === 'string')
       return { status: 'mfa_required', mfaTicket: body.mfaTicket }
-    if (typeof body.accessToken !== 'string')
-      throw new Error('Sign-in response did not include a token')
-    const tokens: OAuthTokens = {
-      access_token: body.accessToken,
-      token_type: 'Bearer',
-    }
-    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
-    await this.persist(tokens)
-    const user = await this.loadUserInfo(tokens.access_token)
-    this.publish({ user, isLoading: false, error: null })
+    const user = await this.completeSessionSignIn(body, 'Sign-in response did not include a token')
     return { status: 'signed_in', user }
   }
 
   async linkAccount(input: LinkAccountInput): Promise<void> {
     const stored = await this.config.storage.read()
     if (!stored) throw new Error('Authentication required to link an account')
-    const response = await this.jsonRequest('/auth/account/link', 'POST', input, stored.accessToken)
+    const response = await this.authorizedFetch(this.url('/auth/account/link'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(input),
+    })
     if (!response.ok)
       throw new Error(
         await this.errorMessage(response, `Account linking failed (${response.status})`),
@@ -259,11 +352,12 @@ export class KlockNativeAuth {
   async unlinkAccount(provider: string): Promise<void> {
     const stored = await this.config.storage.read()
     if (!stored) throw new Error('Authentication required to unlink an account')
-    const response = await this.jsonRequest(
-      `/auth/account/link/${encodeURIComponent(provider)}`,
-      'DELETE',
-      undefined,
-      stored.accessToken,
+    const response = await this.authorizedFetch(
+      this.url(`/auth/account/link/${encodeURIComponent(provider)}`),
+      {
+        method: 'DELETE',
+        headers: { Accept: 'application/json' },
+      },
     )
     if (!response.ok)
       throw new Error(
@@ -278,37 +372,66 @@ export class KlockNativeAuth {
         await this.errorMessage(response, `MFA verification failed (${response.status})`),
       )
     const body = (await response.json()) as Record<string, unknown>
-    if (typeof body.accessToken !== 'string')
-      throw new Error('MFA verification response did not include a token')
-    const tokens: OAuthTokens = {
-      access_token: body.accessToken,
-      token_type: 'Bearer',
-    }
-    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
-    await this.persist(tokens)
-    const user = await this.loadUserInfo(tokens.access_token)
-    this.publish({ user, isLoading: false, error: null })
-    return user
+    return this.completeSessionSignIn(body, 'MFA verification response did not include a token')
   }
 
   async authorizedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
+    if (!this.isAllowedTargetUrl(input)) {
+      throw new Error('authorizedFetch target URL must match the configured baseUrl')
+    }
+
+    const targetUrl: string | URL = input instanceof Request ? input.url : input
+    const method = init.method ?? (input instanceof Request ? input.method : 'GET')
+    const baseHeaders = new Headers(input instanceof Request ? input.headers : undefined)
+    if (init.headers) {
+      new Headers(init.headers).forEach((value: string, key: string) => {
+        baseHeaders.set(key, value)
+      })
+    }
+    const callerSuppliedAuth = baseHeaders.has('Authorization')
+    const callerSuppliedCsrf = baseHeaders.has('X-CSRF-Token')
+
+    // Buffer non-replayable bodies before the first attempt so a 401 retry can replay intact.
+    let replayableBody: BodyInit | null | undefined = init.body
+    if (replayableBody === undefined && input instanceof Request && input.body !== null) {
+      replayableBody = await input.clone().arrayBuffer()
+    } else if (isReadableStreamLike(replayableBody)) {
+      replayableBody = await new Response(replayableBody).arrayBuffer()
+    }
+
     const stored = await this.config.storage.read()
-    const buildHeaders = (accessToken?: string) => {
-      const headers = new Headers(init.headers)
+    const buildHeaders = (tokens: StoredTokens | null) => {
+      const headers = new Headers(baseHeaders)
       if (!headers.has('X-Klock-SDK')) headers.set('X-Klock-SDK', SDK_HEADER)
-      if (accessToken && !headers.has('Authorization')) {
-        headers.set('Authorization', `Bearer ${accessToken}`)
+      if (tokens?.accessToken && !callerSuppliedAuth) {
+        headers.set('Authorization', `Bearer ${tokens.accessToken}`)
+      }
+      if (tokens?.csrfToken && isStateChangingMethod(method) && !callerSuppliedCsrf) {
+        headers.set('X-CSRF-Token', tokens.csrfToken)
       }
       return headers
     }
-    const response = await this.fetcher(input, {
-      ...init,
-      headers: buildHeaders(stored?.accessToken),
-    })
+
+    const buildInit = (tokens: StoredTokens | null): RequestInit => {
+      const nextInit: RequestInit = {
+        ...init,
+        method,
+        headers: buildHeaders(tokens),
+      }
+      if (replayableBody !== undefined) {
+        nextInit.body = replayableBody
+      }
+      return nextInit
+    }
+
+    const response = await this.fetcher(targetUrl, buildInit(stored))
     if (response.status !== 401 || !stored) return response
-    const rotated = await this.rotate()
-    if (!rotated) return response
-    return this.fetcher(input, { ...init, headers: buildHeaders(rotated.access_token) })
+    const rotation = await this.rotateResult()
+    if (rotation.status !== 'rotated') return response
+    if (!this.isAllowedTargetUrl(targetUrl)) {
+      throw new Error('authorizedFetch target URL must match the configured baseUrl')
+    }
+    return this.fetcher(targetUrl, buildInit(rotation.tokens))
   }
 
   async listBrokers(): Promise<AuthBrokers> {
@@ -344,16 +467,7 @@ export class KlockNativeAuth {
     const body = (await response.json()) as Record<string, unknown>
     if (response.status === 202 && typeof body.mfaTicket === 'string')
       return { status: 'mfa_required', mfaTicket: body.mfaTicket }
-    if (typeof body.accessToken !== 'string')
-      throw new Error('Sign-in response did not include a token')
-    const tokens: OAuthTokens = {
-      access_token: body.accessToken,
-      token_type: 'Bearer',
-    }
-    if (typeof body.refreshToken === 'string') tokens.refresh_token = body.refreshToken
-    await this.persist(tokens)
-    const user = await this.loadUserInfo(tokens.access_token)
-    this.publish({ user, isLoading: false, error: null })
+    const user = await this.completeSessionSignIn(body, 'Sign-in response did not include a token')
     return { status: 'signed_in', user }
   }
 
@@ -466,8 +580,10 @@ export class KlockNativeAuth {
     )
       throw new Error('Invalid pending PKCE authorization')
     const { state, verifier } = pending as { state: string; verifier: string }
-    await this.config.storage.removeAuxiliary(VERIFIER_KEY)
+    // Validate OAuth state before deleting the stored PKCE verifier so mismatched
+    // or spoofed callbacks cannot invalidate an in-flight authorization ceremony.
     if (callback.searchParams.get('state') !== state) throw new Error('OAuth state mismatch')
+    await this.config.storage.removeAuxiliary(VERIFIER_KEY)
     const error = callback.searchParams.get('error')
     if (error) throw new Error(`OAuth authorization failed: ${error}`)
     const code = callback.searchParams.get('code')
@@ -479,8 +595,8 @@ export class KlockNativeAuth {
       client_id: this.config.clientId,
       code_verifier: verifier,
     })
-    await this.persist(tokens)
-    const user = await this.loadUserInfo(tokens.access_token)
+    await this.persistOAuth(tokens)
+    const user = await this.loadOAuthUserInfo(tokens.access_token)
     this.publish({ user, isLoading: false, error: null })
     return user
   }
@@ -491,49 +607,69 @@ export class KlockNativeAuth {
       this.publish({ user: null, isLoading: false, error: null })
       return null
     }
-    try {
-      const user = await this.loadUserInfo(tokens.accessToken)
-      this.publish({ user, isLoading: false, error: null })
-      return user
-    } catch {
-      const rotated = await this.rotate()
-      if (!rotated) {
-        this.publish({ user: null, isLoading: false, error: null })
-        return null
-      }
-      const user = await this.loadUserInfo(rotated.access_token)
-      this.publish({ user, isLoading: false, error: null })
-      return user
-    }
+    return this.validateOrRotate(tokens)
   }
 
   async revalidate(): Promise<KlockUserInfo | null> {
     const stored = await this.config.storage.read()
     if (!stored) return null
+    return this.validateOrRotate(stored)
+  }
+
+  private async validateOrRotate(stored: StoredTokens): Promise<KlockUserInfo | null> {
     try {
-      const user = await this.loadUserInfo(stored.accessToken)
+      const user = await this.loadUserForStored(stored)
       this.publish({ user, isLoading: false, error: null })
       return user
-    } catch {
-      const rotated = await this.rotate()
-      if (!rotated) {
+    } catch (cause) {
+      if (!isDefinitiveAuthError(cause)) {
+        // Keep stored tokens and current session on transient network or 5xx errors.
+        const error = cause instanceof Error ? cause : new Error(String(cause))
+        this.publish({ user: this.state.user, isLoading: false, error })
+        return this.state.user
+      }
+      const rotation = await this.rotateResult()
+      if (rotation.status === 'auth_failed') {
         await this.config.storage.clear()
+        this.completedCallback = undefined
         this.publish({ user: null, isLoading: false, error: null })
         return null
       }
-      const user = await this.loadUserInfo(rotated.access_token)
-      this.publish({ user, isLoading: false, error: null })
-      return user
+      if (rotation.status === 'transient_error') {
+        this.publish({ user: this.state.user, isLoading: false, error: rotation.error })
+        return this.state.user
+      }
+      try {
+        const user = await this.loadUserForStored(rotation.tokens)
+        this.publish({ user, isLoading: false, error: null })
+        return user
+      } catch (loadErr) {
+        if (isDefinitiveAuthError(loadErr)) {
+          await this.config.storage.clear()
+          this.completedCallback = undefined
+          this.publish({ user: null, isLoading: false, error: null })
+          return null
+        }
+        const error = loadErr instanceof Error ? loadErr : new Error(String(loadErr))
+        this.publish({ user: this.state.user, isLoading: false, error })
+        return this.state.user
+      }
     }
   }
 
   async reload() {
     return this.revalidate()
   }
+
   async signOut() {
     const tokens = await this.config.storage.read()
     try {
-      if (tokens) {
+      if (tokens?.tokenKind === 'session') {
+        await this.fetcher(this.url('/auth/session/signout'), {
+          method: 'POST',
+          headers: this.headers(tokens.accessToken, tokens.csrfToken),
+        })
+      } else if (tokens?.refreshToken) {
         await this.fetcher(this.url('/oauth2/revoke'), {
           method: 'POST',
           headers: new Headers({
@@ -546,18 +682,41 @@ export class KlockNativeAuth {
             client_id: this.config.clientId,
           }).toString(),
         })
+      } else if (tokens?.accessToken) {
+        await this.fetcher(this.url('/oauth2/revoke'), {
+          method: 'POST',
+          headers: new Headers({
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'X-Klock-SDK': SDK_HEADER,
+          }),
+          body: new URLSearchParams({
+            token: tokens.accessToken,
+            token_type_hint: 'access_token',
+            client_id: this.config.clientId,
+          }).toString(),
+        })
       }
     } finally {
+      this.completedCallback = undefined
       await this.config.storage.clear()
       this.publish({ user: null, isLoading: false, error: null })
     }
   }
 
-  private async loadUserInfo(accessToken: string): Promise<KlockUserInfo> {
+  private async loadUserForStored(stored: StoredTokens): Promise<KlockUserInfo> {
+    return stored.tokenKind === 'session'
+      ? this.loadSessionUserInfo(stored.accessToken)
+      : this.loadOAuthUserInfo(stored.accessToken)
+  }
+
+  private async loadOAuthUserInfo(accessToken: string): Promise<KlockUserInfo> {
     const response = await this.fetcher(this.url('/oauth2/userinfo'), {
       headers: this.headers(accessToken),
     })
-    if (!response.ok) throw new Error(`Userinfo request failed (${response.status})`)
+    if (!response.ok) {
+      const info = await this.errorInfo(response, `Userinfo request failed (${response.status})`)
+      throw new AuthHttpError(info.message, response.status, info.code)
+    }
     const body: unknown = await response.json()
     if (
       typeof body !== 'object' ||
@@ -570,6 +729,39 @@ export class KlockNativeAuth {
     return body as KlockUserInfo
   }
 
+  private async loadSessionUserInfo(accessToken: string): Promise<KlockUserInfo> {
+    const headers = this.headers(accessToken)
+    headers.set('Accept', 'application/json')
+    const response = await this.fetcher(this.url('/auth/session/me'), { headers })
+    if (!response.ok) {
+      const info = await this.errorInfo(response, `Session request failed (${response.status})`)
+      throw new AuthHttpError(info.message, response.status, info.code)
+    }
+    const csrfFromHeader = response.headers.get('X-CSRF-Token')
+    if (csrfFromHeader) {
+      const current = await this.config.storage.read()
+      if (
+        current &&
+        current.tokenKind === 'session' &&
+        current.accessToken === accessToken &&
+        current.csrfToken !== csrfFromHeader
+      ) {
+        await this.config.storage.write({ ...current, csrfToken: csrfFromHeader })
+      }
+    }
+    const body: unknown = await response.json()
+    if (typeof body !== 'object' || body === null) {
+      throw new Error('Session response did not contain a user profile')
+    }
+    const record = body as Record<string, unknown>
+    const sub =
+      typeof record.sub === 'string' ? record.sub : typeof record.id === 'string' ? record.id : null
+    if (!sub) {
+      throw new Error('Session response did not contain a subject')
+    }
+    return { ...record, sub } as KlockUserInfo
+  }
+
   private async tokenRequest(values: Record<string, string>): Promise<OAuthTokens> {
     const response = await this.fetcher(this.url('/oauth2/token'), {
       method: 'POST',
@@ -579,8 +771,11 @@ export class KlockNativeAuth {
       }),
       body: new URLSearchParams(values).toString(),
     })
+    if (!response.ok) {
+      const info = await this.errorInfo(response, `Token request failed (${response.status})`)
+      throw new AuthHttpError(info.message, response.status, info.code)
+    }
     const body: unknown = await response.json()
-    if (!response.ok) throw new Error(`Token request failed (${response.status})`)
     if (
       typeof body !== 'object' ||
       body === null ||
@@ -590,14 +785,17 @@ export class KlockNativeAuth {
     return body as OAuthTokens
   }
 
-  private async persist(tokens: OAuthTokens) {
-    const previous = await this.config.storage.read()
-    const refreshToken = tokens.refresh_token ?? previous?.refreshToken
-    if (!refreshToken) throw new Error('Token response did not contain a refresh token')
-    await this.config.storage.write({ accessToken: tokens.access_token, refreshToken })
+  private async persistOAuth(tokens: OAuthTokens, fallbackRefreshToken?: string) {
+    const refreshToken = tokens.refresh_token ?? fallbackRefreshToken
+    const next: StoredTokens = { accessToken: tokens.access_token }
+    if (typeof refreshToken === 'string' && refreshToken !== '') {
+      next.refreshToken = refreshToken
+    }
+    await this.config.storage.write(next)
+    return next
   }
 
-  private rotate(): Promise<OAuthTokens | null> {
+  private rotateResult(): Promise<RotationOutcome> {
     if (this.rotation) return this.rotation
     this.rotation = this.performRotation().finally(() => {
       this.rotation = undefined
@@ -605,19 +803,67 @@ export class KlockNativeAuth {
     return this.rotation
   }
 
-  private async performRotation(): Promise<OAuthTokens | null> {
+  private async performRotation(): Promise<RotationOutcome> {
     const tokens = await this.config.storage.read()
-    if (!tokens) return null
+    if (!tokens) {
+      return { status: 'auth_failed', error: new AuthHttpError('No stored session', 401) }
+    }
+    if (tokens.tokenKind === 'session') {
+      try {
+        const body = tokens.refreshToken ? { refreshToken: tokens.refreshToken } : undefined
+        const response = await this.jsonRequest(
+          '/auth/session/refresh',
+          'POST',
+          body,
+          tokens.accessToken,
+          tokens.csrfToken,
+        )
+        if (!response.ok) {
+          const info = await this.errorInfo(response, `Session refresh failed (${response.status})`)
+          throw new AuthHttpError(info.message, response.status, info.code)
+        }
+        const payload = (await response.json()) as Record<string, unknown>
+        const next = this.extractSessionTokens(
+          payload,
+          'Session refresh response did not include an access token',
+        )
+        if (!next.csrfToken && tokens.csrfToken) {
+          next.csrfToken = tokens.csrfToken
+        }
+        await this.config.storage.write(next)
+        return { status: 'rotated', tokens: next }
+      } catch (cause) {
+        if (isDefinitiveAuthError(cause)) {
+          return { status: 'auth_failed', error: cause as Error }
+        }
+        return {
+          status: 'transient_error',
+          error: cause instanceof Error ? cause : new Error(String(cause)),
+        }
+      }
+    }
+    if (!tokens.refreshToken) {
+      return {
+        status: 'auth_failed',
+        error: new AuthHttpError('No refresh token available', 401, 'invalid_grant'),
+      }
+    }
     try {
       const rotated = await this.tokenRequest({
         grant_type: 'refresh_token',
         refresh_token: tokens.refreshToken,
         client_id: this.config.clientId,
       })
-      await this.persist(rotated)
-      return rotated
-    } catch {
-      return null
+      const persisted = await this.persistOAuth(rotated, tokens.refreshToken)
+      return { status: 'rotated', tokens: persisted }
+    } catch (cause) {
+      if (isDefinitiveAuthError(cause)) {
+        return { status: 'auth_failed', error: cause as Error }
+      }
+      return {
+        status: 'transient_error',
+        error: cause instanceof Error ? cause : new Error(String(cause)),
+      }
     }
   }
 }
