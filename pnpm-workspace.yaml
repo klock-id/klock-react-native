@@ -4,3 +4,8 @@ allowBuilds:
 minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - '@klock-id/js'
+overrides:
+  node-forge: '>=1.5.0'
+  fast-xml-parser: '>=5.12.1'
+  minimatch: '>=11.0.8'
+  image-size: '>=2.0.3'
